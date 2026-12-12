@@ -1958,7 +1958,14 @@ function handleOrder(data) {
   const target       = getTargetWithHoliday(now, dayOfWeek);
   const rawOrder     = target - currentStock;
   const calcOrder    = rawOrder <= 0 ? 0 : Math.round(rawOrder);
-  const gcOrder      = Math.min(Math.max(calcOrder, CONFIG.BAESEOK.MIN_ORDER), CONFIG.BAESEOK.MAX_ORDER);
+  let   gcOrder      = Math.min(Math.max(calcOrder, CONFIG.BAESEOK.MIN_ORDER), CONFIG.BAESEOK.MAX_ORDER);
+  // 🥩 [v6.0 26-12-12] 곱창은 사장앱 서버가 매출 통계로 계산해 직원앱이 gc_plan 으로 넘깁니다 (0~2)
+  //   사장님 「매일 기록은 하되, 시키고 말고의 판단을 직원이 하지 않는 방향」 · 「주문에는 반드시 곱창 1보」
+  //   ⚠️ gc_plan 이 없으면(옛 판·서버 못 닿음) 위 옛 계산 그대로 — 끊기지 않게
+  const 자동 = data.gc_plan !== undefined && data.gc_plan !== null && data.gc_plan !== '' && !isNaN(+data.gc_plan);
+  const 딸린것 = dc > 0 || mc > 0 || mcMax || extras.length > 0;
+  if (자동) gcOrder = Math.min(CONFIG.BAESEOK.MAX_ORDER, Math.max(딸린것 ? 1 : 0, Math.round(+data.gc_plan)));
+  const 안시킴 = 자동 && gcOrder === 0 && !딸린것;
 
   console.log('발주계산 | 요일:' + dayOfWeek + ' 현재고:' + currentStock + ' 목표:' + target + ' 계산:' + calcOrder + ' 최종:' + gcOrder + ' 지연발송:' + isMondayDelay);
 
@@ -1974,7 +1981,26 @@ function handleOrder(data) {
   const 정정날짜 = 정정 ? ' ⚠️정정' : '';
   if (앞발주수 > 0) console.log('정정 발주 | 앞 발주 ' + 앞발주수 + '줄 대체됨 · 예약중:' + 예약중);
 
-  logOrderToSheet(dateStr, gcUse, gcDone, gcIng, currentStock, target, gcOrder, dc, mc, extras, isMondayDelay, 고기요일글_(data.days));
+  logOrderToSheet(dateStr, gcUse, gcDone, gcIng, currentStock, target, gcOrder, dc, mc, extras, isMondayDelay, 고기요일글_(data.days), 자동 ? (안시킴 ? '통계·안시킴' : '통계') : '');
+
+  // 🥩 [v6.0] 곱창도 넉넉하고 대창·막창·추가도 없음 → 업체에 안 보냄 · 재고 기록만 · 사장님께만 알림
+  if (안시킴) {
+    if (예약중) 예약발주거두기_();
+    const 취소 = 앞발주수 > 0 && !예약중;   // 업체가 앞 발주를 이미 받았다 → 취소 문자
+    if (취소) {
+      const rc = sendAlimtalk(CONFIG.VENDOR_NUMBER, CONFIG.KAKAO.TEMPLATES.VENDOR_ORDER, { '날짜': dateStr + ' ⚠️정정', '발주요약': '⚠️ 정정 — 앞서 보낸 발주는 취소합니다. 오늘은 주문 없습니다' });
+      if (!rc.ok) alertFailure('고기 발주 취소 문자 실패', dateStr, rc.error);
+    }
+    sendAlimtalk(CONFIG.OWNER_NUMBER, CONFIG.KAKAO.TEMPLATES.ORDER_REPORT, {
+      '날짜'     : dateStr,
+      '쓰는것'   : String(gcUse) + 요일괄호_(data.days, 'use'),
+      '연육완료' : String(gcDone) + 요일괄호_(data.days, 'done'),
+      '연육중'   : String(gcIng) + 요일괄호_(data.days, 'ing'),
+      '목표'     : '통계 계산',
+      '발주요약' : '오늘은 안 시킴 — 곱창 재고 넉넉 (재고만 기록)' + (취소 ? '\n▶ 앞서 보낸 발주는 업체에 취소 문자' : ''),
+    });
+    return jsonResponse({ ok: true, gc_order: 0, target: target, none: true });
+  }
 
   const orderParts = ['곱창 ' + gcOrder + '개'];
   if (dc > 0) orderParts.push('대창 ' + dc + '개');
@@ -1987,7 +2013,7 @@ function handleOrder(data) {
   const holidayNote = target > baseTarget ? ' (+1 연휴보정)' : '';
   const minNote     = gcOrder === CONFIG.BAESEOK.MIN_ORDER && calcOrder < CONFIG.BAESEOK.MIN_ORDER ? ' (최소' + CONFIG.BAESEOK.MIN_ORDER + '개 적용)' : '';
   const maxNote     = gcOrder === CONFIG.BAESEOK.MAX_ORDER && calcOrder > CONFIG.BAESEOK.MAX_ORDER ? ' (최대' + CONFIG.BAESEOK.MAX_ORDER + '개 적용)' : '';
-  const bigoNote    = holidayNote + minNote + maxNote;
+  const bigoNote    = 자동 ? ' (통계 계산)' : holidayNote + minNote + maxNote;
 
   if (isMondayDelay) {
     // [v2.1] 실제 발송 시점(마지막 휴무일 저녁 20시)을 계산 — 휴무일이
@@ -2678,7 +2704,7 @@ function 고기요일글_(d) {
   return ['use', 'done', 'ing'].filter(function (k) { return (d[k] || []).filter(Boolean).length; })
     .map(function (k) { return 이름[k] + ' ' + d[k].filter(Boolean).join(','); }).join(' · ');
 }
-function logOrderToSheet(dateStr, gcUse, gcDone, gcIng, total, target, gcOrder, dc, mc, extras, isMondayDelay, 요일) {
+function logOrderToSheet(dateStr, gcUse, gcDone, gcIng, total, target, gcOrder, dc, mc, extras, isMondayDelay, 요일, 계산) {
   const ss    = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID);
   const sheet = ss.getSheetByName(CONFIG.SHEET_ORDER) || ss.insertSheet(CONFIG.SHEET_ORDER);
   if (sheet.getLastRow() === 0) {
@@ -2689,7 +2715,7 @@ function logOrderToSheet(dateStr, gcUse, gcDone, gcIng, total, target, gcOrder, 
   const delayNote   = isMondayDelay ? ' (휴무 지연발송)' : '';
   // [v5.1] M 상태(정정되면 「대체됨」) · N 보낸 시각 — 매장앱이 두 폰에서 같이 봅니다
   // ⚠️ O칸 = 고기 요일 (26-10-14) · 앞 칸들은 그대로 (손익·meatToday 가 읽는 자리)
-  sheet.appendRow([dateStr,'백석점',gcUse,gcDone,gcIng,total,target,gcOrder,dc,mc,extras.join(', '),holidayNote+delayNote,'',보낸시각_(),요일 || '']);
+  sheet.appendRow([dateStr,'백석점',gcUse,gcDone,gcIng,total,target,gcOrder,dc,mc,extras.join(', '),holidayNote+delayNote+(계산 ? ' ' + 계산 : ''),'',보낸시각_(),요일 || '']);
 }
 
 function logStockToSheet(dateStr, gc, dc, mc, bs, extras) {
