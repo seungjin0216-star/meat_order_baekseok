@@ -1962,10 +1962,15 @@ function handleOrder(data) {
   // 🥩 [v6.0 26-12-12] 곱창은 사장앱 서버가 매출 통계로 계산해 직원앱이 gc_plan 으로 넘깁니다 (0~2)
   //   사장님 「매일 기록은 하되, 시키고 말고의 판단을 직원이 하지 않는 방향」 · 「주문에는 반드시 곱창 1보」
   //   ⚠️ gc_plan 이 없으면(옛 판·서버 못 닿음) 위 옛 계산 그대로 — 끊기지 않게
+  // 🥩 [v6.1 26-12-22] 사장님 「계산은 굳이 직원이 봐야 의미없어. 뒤에서해야해」 → 앱이 안 넘기면 여기서 직접 물어봅니다
+  //   사장님 「토요일은 정말 지금 체계를 잡기 위한거니까 기록만해」 → 토요일(영업일)은 업체에 절대 안 보냄 · 발주는 일요일 재고로
+  const 토기록 = dayOfWeek === 6;
+  if (!토기록 && (data.gc_plan === undefined || data.gc_plan === null || data.gc_plan === '')) data.gc_plan = 곱창계산받기_(data);
   const 자동 = data.gc_plan !== undefined && data.gc_plan !== null && data.gc_plan !== '' && !isNaN(+data.gc_plan);
   const 딸린것 = dc > 0 || mc > 0 || mcMax || extras.length > 0;
-  if (자동) gcOrder = Math.min(CONFIG.BAESEOK.MAX_ORDER, Math.max(딸린것 ? 1 : 0, Math.round(+data.gc_plan)));
-  const 안시킴 = 자동 && gcOrder === 0 && !딸린것;
+  if (토기록) gcOrder = 0;
+  else if (자동) gcOrder = Math.min(CONFIG.BAESEOK.MAX_ORDER, Math.max(딸린것 ? 1 : 0, Math.round(+data.gc_plan)));
+  const 안시킴 = 토기록 || (자동 && gcOrder === 0 && !딸린것);
 
   console.log('발주계산 | 요일:' + dayOfWeek + ' 현재고:' + currentStock + ' 목표:' + target + ' 계산:' + calcOrder + ' 최종:' + gcOrder + ' 지연발송:' + isMondayDelay);
 
@@ -1975,13 +1980,15 @@ function handleOrder(data) {
   //   ⚠️ 앞 발주가 아직 예약 상태(업체가 못 받음)면 정정 문자를 보낼 필요가 없습니다.
   //      예약만 이번 것으로 바뀝니다.
   const 예약중 = 예약발주날짜_() === dateStr;
-  const 앞발주수 = 앞줄대체_(CONFIG.SHEET_ORDER, dateStr, 13);
+  //   ⚠️ [v6.1] 앞 줄이 「안 시킴」(곱창 0)이면 업체는 받은 것이 없음 → 정정·취소 문자 보내지 않음
+  const 앞발주수 = 앞발송수_(dateStr);
+  앞줄대체_(CONFIG.SHEET_ORDER, dateStr, 13);
   const 정정 = 앞발주수 > 0 && !예약중;           // 업체가 이미 앞 문자를 받았다
   const 정정머리 = 정정 ? '⚠️ 정정 — 앞서 보낸 발주 대신 이것으로 부탁드립니다\n' : '';
   const 정정날짜 = 정정 ? ' ⚠️정정' : '';
   if (앞발주수 > 0) console.log('정정 발주 | 앞 발주 ' + 앞발주수 + '줄 대체됨 · 예약중:' + 예약중);
 
-  logOrderToSheet(dateStr, gcUse, gcDone, gcIng, currentStock, target, gcOrder, dc, mc, extras, isMondayDelay, 고기요일글_(data.days), 자동 ? (안시킴 ? '통계·안시킴' : '통계') : '');
+  logOrderToSheet(dateStr, gcUse, gcDone, gcIng, currentStock, target, gcOrder, 토기록 ? 0 : dc, 토기록 ? 0 : mc, 토기록 ? [] : extras, isMondayDelay, 고기요일글_(data.days), 토기록 ? '토요일·기록만' : 자동 ? (안시킴 ? '통계·안시킴' : '통계') : '');
 
   // 🥩 [v6.0] 곱창도 넉넉하고 대창·막창·추가도 없음 → 업체에 안 보냄 · 재고 기록만 · 사장님께만 알림
   if (안시킴) {
@@ -1996,8 +2003,9 @@ function handleOrder(data) {
       '쓰는것'   : String(gcUse) + 요일괄호_(data.days, 'use'),
       '연육완료' : String(gcDone) + 요일괄호_(data.days, 'done'),
       '연육중'   : String(gcIng) + 요일괄호_(data.days, 'ing'),
-      '목표'     : '통계 계산',
-      '발주요약' : '오늘은 안 시킴 — 곱창 재고 넉넉 (재고만 기록)' + (취소 ? '\n▶ 앞서 보낸 발주는 업체에 취소 문자' : ''),
+      '목표'     : 토기록 ? '토요일 기록만' : '통계 계산',
+      '발주요약' : (토기록 ? '토요일 — 재고만 기록 (업체에 안 보냄 · 발주는 일요일)' + (딸린것 ? '\n⚠️ 대창·막창·추가를 골랐지만 안 보냈습니다 → 일요일에 넣어 주세요' : '')
+                            : '오늘은 안 시킴 — 곱창 재고 넉넉 (재고만 기록)') + (취소 ? '\n▶ 앞서 보낸 발주는 업체에 취소 문자' : ''),
     });
     return jsonResponse({ ok: true, gc_order: 0, target: target, none: true });
   }
@@ -2160,6 +2168,33 @@ function 앞줄대체_(시트이름, dateStr, 상태열) {
     수++;
   }
   return 수;
+}
+
+/** [v6.1] 같은 날 앞서 **업체에 보낸(또는 예약한)** 고기 발주 수 — 곱창 0 은 기록만 한 줄이라 안 셈 · 읽기만 */
+function 앞발송수_(dateStr) {
+  const sheet = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID).getSheetByName(CONFIG.SHEET_ORDER);
+  if (!sheet || sheet.getLastRow() < 2) return 0;
+  const n = Math.min(300, sheet.getLastRow() - 1);
+  return sheet.getRange(sheet.getLastRow() - n + 1, 1, n, 13).getValues().filter(function (r) {
+    return String(r[0]).trim() === dateStr && String(r[1]).trim() === '백석점' && String(r[12]).trim() !== '대체됨' && Number(r[7]) > 0;
+  }).length;
+}
+
+/** [v6.1] 곱창 몇 보 — 사장앱 서버(meatplan)에 물어봄. 못 받으면 '' → 옛 계산으로 (발주가 끊기지 않게) */
+function 곱창계산받기_(data) {
+  const n = function (v) { return parseFloat(v) || 0; };
+  const 보낼것 = JSON.stringify({ code: 'baekseok', use: n(data.gc_use), done: n(data.gc_done), ing: n(data.gc_ing), dc: n(data.dc), mc: n(data.mc),
+    mcMax: data.mc_max === true, extras: data.extras || [], days: data.days || {}, commit: true });
+  for (let i = 0; i < 2; i++) {
+    try {
+      const res = UrlFetchApp.fetch('https://endearing-frangollo-dc109d.netlify.app/.netlify/functions/owner-api?a=meatplan',
+        { method: 'post', contentType: 'text/plain', payload: 보낼것, muteHttpExceptions: true });
+      const j = JSON.parse(res.getContentText());
+      if (j && j.ok && !isNaN(+j.gc)) return +j.gc;
+      console.log('곱창 계산 응답 이상: ' + res.getResponseCode());
+    } catch (e) { console.log('곱창 계산 못 받음: ' + e.message); }
+  }
+  return '';
 }
 
 /** 상태 · 보낸 시각 머리글이 비어 있으면 채웁니다 (옛 시트는 이 칸이 없습니다) */
