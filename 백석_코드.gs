@@ -229,7 +229,11 @@ const HOLIDAYS_2026 = [
   '2026-10-05', // 대체공휴일(개천절)
   '2026-10-09', // 한글날
   '2026-12-25', // 크리스마스
-  '2027-01-01', // 신정 — ⚠️ 2027 나머지는 아직 안 넣음 (설 전까지 · 사장앱 서버 업체공휴일 도 같이)
+  '2026-05-01', '2026-06-03', // 노동절 · 지방선거일 (26-12-22 빠져 있던 것)
+  // 2027 — 월력요항 + 구글 공휴일 달력으로 맞춤 (26-12-23)
+  '2027-01-01', '2027-02-06', '2027-02-07', '2027-02-08', '2027-02-09', '2027-03-01', '2027-05-01', '2027-05-03', '2027-05-05', '2027-05-13',
+  '2027-06-06', '2027-07-17', '2027-07-19', '2027-08-15', '2027-08-16', '2027-09-14', '2027-09-15', '2027-09-16',
+  '2027-10-03', '2027-10-04', '2027-10-09', '2027-10-11', '2027-12-25', '2027-12-27',
 ];
 
 // ⚠️ [v2.2] "누가 쉬는 날인가" 를 셋으로 나눴습니다
@@ -247,7 +251,40 @@ const HOLIDAYS_2026 = [
 
 function isHoliday(date) {
   const key = Utilities.formatDate(date, 'Asia/Seoul', 'yyyy-MM-dd');
-  return HOLIDAYS_2026.indexOf(key) !== -1;
+  return 공휴일목록_().indexOf(key) !== -1;
+}
+
+/** [v6.2 26-12-23] 사장님 「공휴일은 정말 무조건 반영하 수 있게끔」
+ *  구글 한국 공휴일 달력(대체공휴일·선거일·임시공휴일이 저절로 들어옴) + 위 고정 목록 + 마지막으로 잘 받은 것을 **합침**
+ *  ⚠️ 하나만 믿지 않음 — 구글엔 2027-02-06(설 전날)이 없었고, 고정 목록엔 노동절·선거일이 없었음
+ *  못 받아도 나머지 둘로 돌아감 · 6시간마다 새로 받음 */
+var 공휴일기억_ = null;
+function 공휴일목록_() {
+  if (공휴일기억_) return 공휴일기억_;
+  let 받은것 = [];
+  const props = PropertiesService.getScriptProperties();
+  try {
+    const cache = CacheService.getScriptCache(), 있던것 = cache.get('공휴일_v1');
+    if (있던것) 받은것 = JSON.parse(있던것);
+    else {
+      const t = UrlFetchApp.fetch('https://calendar.google.com/calendar/ical/ko.south_korea%23holiday%40group.v.calendar.google.com/public/basic.ics', { muteHttpExceptions: true }).getContentText();
+      const 올해 = new Date().getFullYear();
+      t.split('BEGIN:VEVENT').slice(1).forEach(function (e) {
+        const d = e.match(/DTSTART[^:\r\n]*:(\d{4})(\d{2})(\d{2})/);
+        if (!d || !/DESCRIPTION[^:\r\n]*:공휴일/.test(e) || +d[1] < 올해 || +d[1] > 올해 + 1) return;   // 어버이날 같은 「기념일」은 뺌
+        받은것.push(d[1] + '-' + d[2] + '-' + d[3]);
+      });
+      if (받은것.length < 10) throw new Error('공휴일이 ' + 받은것.length + '개뿐');
+      cache.put('공휴일_v1', JSON.stringify(받은것), 21600);
+      props.setProperty('공휴일_마지막', JSON.stringify(받은것));
+    }
+  } catch (err) {
+    console.log('공휴일 달력 못 받음 → 마지막 것 + 고정 목록: ' + err.message);
+    try { 받은것 = JSON.parse(props.getProperty('공휴일_마지막') || '[]'); } catch (e2) { 받은것 = []; }
+  }
+  const 모두 = {}; HOLIDAYS_2026.concat(받은것).forEach(function (d) { 모두[d] = 1; });
+  공휴일기억_ = Object.keys(모두).sort();
+  return 공휴일기억_;
 }
 
 // 우리 가게가 쉬는 날 — 화요일만
@@ -1980,7 +2017,7 @@ function handleOrder(data) {
   //   ⚠️ 앞 줄은 지우지 않고 M열에 「대체됨」만 적습니다 (기록을 지우지 않는 규칙)
   //   ⚠️ 앞 발주가 아직 예약 상태(업체가 못 받음)면 정정 문자를 보낼 필요가 없습니다.
   //      예약만 이번 것으로 바뀝니다.
-  const 예약중 = 예약발주날짜_() === dateStr;
+  const 예약중 = 예약목록_().some(function (x) { return x.dateStr === dateStr; });
   //   ⚠️ [v6.1] 앞 줄이 「안 시킴」(곱창 0)이면 업체는 받은 것이 없음 → 정정·취소 문자 보내지 않음
   const 앞발주수 = 앞발송수_(dateStr);
   앞줄대체_(CONFIG.SHEET_ORDER, dateStr, 13);
@@ -1993,7 +2030,7 @@ function handleOrder(data) {
 
   // 🥩 [v6.0] 곱창도 넉넉하고 대창·막창·추가도 없음 → 업체에 안 보냄 · 재고 기록만 · 사장님께만 알림
   if (안시킴) {
-    if (예약중) 예약발주거두기_();
+    if (예약중) 예약발주거두기_(dateStr);
     const 취소 = 앞발주수 > 0 && !예약중;   // 업체가 앞 발주를 이미 받았다 → 취소 문자
     if (취소) {
       const rc = sendAlimtalk(CONFIG.VENDOR_NUMBER, CONFIG.KAKAO.TEMPLATES.VENDOR_ORDER, { '날짜': dateStr + ' ⚠️정정', '발주요약': '⚠️ 정정 — 앞서 보낸 발주는 취소합니다. 오늘은 주문 없습니다' });
@@ -2045,7 +2082,7 @@ function handleOrder(data) {
     if (sendDay.getTime() <= now.getTime()) {
       console.log('예약 시각이 이미 지남 → 즉시 발송으로 전환 (' + sendDayLabel + ' 20:00)');
       // [v5.1] 남아 있는 예약이 있으면 거둡니다. 안 거두면 트리거가 앞 것을 또 보냅니다
-      if (예약중) 예약발주거두기_();
+      if (예약중) 예약발주거두기_(dateStr);
       const rn = sendAlimtalk(CONFIG.VENDOR_NUMBER, CONFIG.KAKAO.TEMPLATES.VENDOR_ORDER, {
         '날짜'     : dateStr + 정정날짜,
         '발주요약' : 정정머리 + orderSummary,
@@ -2065,11 +2102,9 @@ function handleOrder(data) {
       return jsonResponse({ ok: true, gc_order: gcOrder, target: target, correction: 정정 });
     }
 
-    const props = PropertiesService.getScriptProperties();
-    props.setProperty('PENDING_MONDAY_ORDER', JSON.stringify({
-      dateStr      : dateStr,
-      orderSummary : orderSummary,
-    }));
+    const 예약들 = 예약목록_().filter(function (x) { return x.dateStr !== dateStr; });
+    예약들.push({ dateStr: dateStr, orderSummary: orderSummary, 양: { gc: gcOrder, dc: dc, mc: mc, mcMax: mcMax, extras: extras } });
+    예약저장_(예약들);
 
     ScriptApp.getProjectTriggers().forEach(function(t) {
       if (t.getHandlerFunction() === 'sendPendingMondayOrder') ScriptApp.deleteTrigger(t);
@@ -2086,7 +2121,8 @@ function handleOrder(data) {
       '연육중'   : String(gcIng) + 요일괄호_(data.days, 'ing'),
       '목표'     : String(target) + (bigoNote ? bigoNote : ''),
       '발주요약' : orderSummary + '\n▶ ' + sendDayLabel + ' 20:00 업체 자동발송' +
-                   (앞발주수 > 0 ? '\n▶ 앞서 넣은 예약을 이것으로 바꿨습니다' : ''),
+                   (앞발주수 > 0 ? '\n▶ 앞서 넣은 예약을 이것으로 바꿨습니다' : '') +
+                   (예약들.length > 1 ? '\n▶ 앞날 예약과 합쳐 한 번에: ' + 예약합치기_(예약들) : ''),
     });
 
     // 예약 자체는 저장됐으므로 실패해도 발주는 살아있다.
@@ -2100,7 +2136,7 @@ function handleOrder(data) {
   }
 
   // [v5.1] 바로 보내는 날인데 예약이 남아 있으면 거둡니다 (앞 것이 또 나가지 않게)
-  if (예약중) 예약발주거두기_();
+  if (예약중) 예약발주거두기_(dateStr);
 
   const r1 = sendAlimtalk(CONFIG.OWNER_NUMBER, CONFIG.KAKAO.TEMPLATES.ORDER_REPORT, {
     '날짜'     : dateStr + 정정날짜,
@@ -2133,14 +2169,38 @@ function handleOrder(data) {
 // ════════════════════════════════════════════════════════════
 
 /** 지금 걸려 있는 고기 예약 발주의 영업일 ("26.10.06(월)") — 없으면 '' */
-function 예약발주날짜_() {
+/* [v6.2 26-12-23] 예약은 **여러 날** 들어갈 수 있음 — 월요일이 공휴일이면 일요일·월요일 발주가 둘 다 화요일 20:00 예약
+     ⚠️ 전에는 자리가 하나라 나중 것이 앞 것을 덮어썼음 (앞 날의 대창·천엽까지 사라짐) → 날짜별로 두고 보낼 때 더함
+     같은 날 고쳐 올리면 그날 것만 바뀜 */
+function 예약목록_() {
   const s = PropertiesService.getScriptProperties().getProperty('PENDING_MONDAY_ORDER');
-  if (!s) return '';
-  try { return JSON.parse(s).dateStr || ''; } catch (e) { return ''; }
+  if (!s) return [];
+  try { const p = JSON.parse(s); return Array.isArray(p.목록) ? p.목록 : (p.dateStr ? [{ dateStr: p.dateStr, orderSummary: p.orderSummary }] : []); } catch (e) { return []; }
+}
+/** 예약 여러 날 → 업체 문자 한 통. 수량을 더함 (옛 꼴이 섞이면 줄로 이어 붙임) */
+function 예약합치기_(목록) {
+  if (목록.length === 1) return 목록[0].orderSummary;
+  if (목록.some(function (x) { return !x.양; })) return 목록.map(function (x) { return x.orderSummary; }).join(' + ');
+  const 합 = { gc: 0, dc: 0, mc: 0, mcMax: false, extras: [] };
+  목록.forEach(function (x) { 합.gc += x.양.gc; 합.dc += x.양.dc; 합.mc += x.양.mc; 합.mcMax = 합.mcMax || x.양.mcMax;
+    x.양.extras.forEach(function (e) { if (합.extras.indexOf(e) < 0) 합.extras.push(e); }); });
+  return 발주글_(합);
+}
+function 발주글_(o) {
+  const a = ['곱창 ' + o.gc + '개'];
+  if (o.dc > 0) a.push('대창 ' + o.dc + '개');
+  if (o.mcMax) a.push('막창 최대치'); else if (o.mc > 0) a.push('막창 ' + o.mc + '개');
+  if (o.extras.length > 0) a.push(o.extras.join(' · '));
+  return a.join(' / ');
+}
+function 예약저장_(목록) {
+  PropertiesService.getScriptProperties().setProperty('PENDING_MONDAY_ORDER', JSON.stringify({ dateStr: 목록[목록.length - 1].dateStr, orderSummary: 예약합치기_(목록), 목록: 목록 }));
 }
 
-/** 고기 예약 발주를 거둡니다 (속성 + 트리거) */
-function 예약발주거두기_() {
+/** 그날 예약만 거둡니다 — 다른 날 예약이 남으면 트리거도 그대로 */
+function 예약발주거두기_(dateStr) {
+  const 남은 = 예약목록_().filter(function (x) { return x.dateStr !== dateStr; });
+  if (남은.length) { 예약저장_(남은); console.log('그날 예약만 거둠 · 남은 예약 ' + 남은.length); return; }
   PropertiesService.getScriptProperties().deleteProperty('PENDING_MONDAY_ORDER');
   ScriptApp.getProjectTriggers().forEach(function (t) {
     if (t.getHandlerFunction() === 'sendPendingMondayOrder') ScriptApp.deleteTrigger(t);
@@ -3009,6 +3069,7 @@ function 발주기록보기_(n) {
   };
   const 예약 = PropertiesService.getScriptProperties().getProperty('PENDING_MONDAY_ORDER');
   return {
+    공휴일: 공휴일목록_(),   // 사장앱 서버(곱창 계산)가 같은 목록을 씀
     ok: true, now: Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd HH:mm'),
     발주기록: 끝줄(CONFIG.SHEET_ORDER, 15), 입고기록: 끝줄(CONFIG.SHEET_STOCK, 9), 발송실패: 끝줄('발송실패', 6),
     고기예약: 예약 ? JSON.parse(예약) : null,
