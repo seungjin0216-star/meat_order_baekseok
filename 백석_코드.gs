@@ -510,6 +510,8 @@ const CART_TIME_DEFAULT = { hour: 0, min: 25, nextDay: true, 마감: '00:30' };
 
 // ⚠️ 바구니를 안 쓰는 업체. 주류는 재고를 세어 그때그때 보냅니다.
 const CART_SKIP = ['주류'];
+// 🥬 26-12-26 새벽 1시에 저절로 안 보내는 업체 — 안 보낸 것은 다음 날 바구니로 이어짐 (getCart)
+const 자동안함_ = ['미락'];
 
 // ── 🔔 발주 알림 [v4.0] 2026-09-27 ──────────────────────
 //
@@ -766,7 +768,7 @@ function brief_(p) {
       const 업체 = String(r[3] || '').trim();
       const 줄들 = String(r[4] || '').split('\n');
       // ⚠️ 짧은 문자(SMS)는 한 줄에 「[백석점 발주 10/5(월)] 대파 5, 고추」 — 머리글을 떼야 첫 품목이 「대파」로 잡힙니다 (26-10-06)
-      const 품목글 = (줄들.length > 1 ? 줄들.slice(1).join(' ') : 줄들[0]).replace(/^\s*\[[^\]]*\]\s*/, '').trim();
+      const 품목글 = 문자품목글_(r[4]);
       const 품목 = 품목글.split(',').map(function (x) { return x.trim(); }).filter(Boolean);
       if (sentIdx[업체] === undefined) { sentIdx[업체] = sentOrders.length; sentOrders.push({ supplier: 업체, items: [], at: rowHHMM_(r[0]), failed: false }); }
       const so = sentOrders[sentIdx[업체]];
@@ -1045,7 +1047,7 @@ function getCart(dateStr) {
         if (끊김[u]) return;
         try {
           if (오늘받[u] === undefined) 오늘받[u] = Utilities.formatDate(받을날_(biz, u), 'Asia/Seoul', 'yyyy-MM-dd');
-          if (Utilities.formatDate(받을날_(d, u), 'Asia/Seoul', 'yyyy-MM-dd') !== 오늘받[u]) return;
+          if (자동안함_.indexOf(u) < 0 && Utilities.formatDate(받을날_(d, u), 'Asia/Seoul', 'yyyy-MM-dd') !== 오늘받[u]) return;   // 26-12-26 미락은 01시에 안 나가므로 받을 날이 달라도 이어 감
           이어[u] = true; (이어날[u] = 이어날[u] || {})[글] = true;
         } catch (e) {}
       });
@@ -1069,7 +1071,7 @@ function getCart(dateStr) {
       if (!보냄[업체]) 보냄[업체] = rowHHMM_(r[0]);
       if (줄날짜 === date) {   // 📨 26-10-25 업체에 실제로 간 문자 품목 (품목 칸 = 문자 전문 · 둘째 줄부터 품목)
         const 줄들 = String(r[4] || '').split('\n');
-        const 품목글 = (줄들.length > 1 ? 줄들.slice(1).join(' ') : 줄들[0]).replace(/^\s*\[[^\]]*\]\s*/, '').trim();
+        const 품목글 = 문자품목글_(r[4]);
         보낸내용.push({ supplier: 업체, at: rowHHMM_(r[0]), failed: 상태 === '보냄(실패)', items: 품목글.split(',').map(function (x) { return x.trim(); }).filter(Boolean) });
       }
       continue;
@@ -1195,7 +1197,9 @@ function getCart(dateStr) {
   if (date === formatDate(biz)) {
     const 내일 = new Date(biz); 내일.setDate(내일.getDate() + 1);
     const 업체들 = {}; 담긴것.forEach(function (it) { if (it.supplier !== '주류' && CART_SKIP.indexOf(it.supplier) < 0 && !보냄[it.supplier]) 업체들[it.supplier] = true; });
-    Object.keys(업체들).forEach(function (u) { try { if (우리쉬나_(내일) || 같은날_(받을날_(biz, u), 내일)) 일괄.push(u); } catch (e) { 일괄.push(u); } });
+    /* 🥬 26-12-26 사장님 「22시 한 번만 · 자동으로 안 보냄」 → 미락은 01시 일괄에서 뺌 (22:30 마감이라 01시는 늦음) · 안 보낸 것은 다음 날 바구니로 (위 이어 담기)
+       🔴 내일이 우리 휴무(월요일)면 그대로 넣음 — 그건 발송이 아니라 화 20:30 예약이 됨. 빼면 수요일 납품이 빠짐 */
+    Object.keys(업체들).forEach(function (u) { try { if (자동안함_.indexOf(u) >= 0 && !우리쉬나_(내일)) return; } catch (e) {} try { if (우리쉬나_(내일) || 같은날_(받을날_(biz, u), 내일)) 일괄.push(u); } catch (e) { 일괄.push(u); } });
   }
   return { ok: true, date: date, items: 담긴것, sent: 보냄, liquor: 주류,
            notified: 알림, alerted: 발주알림, alertedTwice: 발주알림두번,
@@ -1314,6 +1318,28 @@ function cartAbsorb(data) {
  *   ⚠️ 완전히 막지는 않습니다. **같은 내용**이 10분 안에 또 올 때만 거릅니다.
  *      빠진 것을 추가로 보내는 것은 내용이 다르므로 그대로 나갑니다.
  */
+/* ✉️ 26-12-26 사장님 「써보니까 텍스트가 적어야 좋아. [백석] 품목1, 품목2 ~~ · 추가시에는 [백석추가] 품목3 더 추가하겠습니다.」
+   🔴 업체 문자는 여기 한 곳에서만 만듦 (주류도 · 앱이 보낸 글은 안 씀)
+   🔴 이 글을 다시 읽는 곳(brief · getCart sentDetail · 방금보냈나_)은 전부 문자품목글_ 로 — 꼬리말이 품목 이름에 붙으면 조용히 틀림 */
+const 추가꼬리_ = ' 더 추가하겠습니다.';
+function 업체문자_(품목들, 추가) {
+  const 머리 = 추가 ? '[백석추가]' : '[백석]', 글 = 품목들.join(', ') + (추가 ? 추가꼬리_ : '');
+  const channel = getByteLen(머리 + ' ' + 글) > CONFIG.FOOD.SMS_MAX_BYTES ? 'LMS' : 'SMS';
+  return { 제목: 머리, channel: channel, body: channel === 'LMS' ? 글 : 머리 + ' ' + 글 };   // LMS 는 머리글이 제목으로
+}
+function 문자품목글_(v) {
+  let s = String(v || ''); const 줄들 = s.split('\n');
+  s = (줄들.length > 1 && /^\s*\[/.test(줄들[0]) ? 줄들.slice(1).join(' ') : 줄들.join(' ')).replace(/^\s*\[[^\]]*\]\s*/, '').trim();
+  return s.slice(-추가꼬리_.trim().length) === 추가꼬리_.trim() ? s.slice(0, -추가꼬리_.trim().length).trim() : s;
+}
+// 그 영업일에 이 업체로 문자가 **실제로 나간** 적이 있나 (실패한 것은 아님)
+function 오늘나갔나_(오늘, 업체) {
+  try {
+    const sheet = getCartSheet_(), last = sheet.getLastRow(); if (last < 2) return false;
+    const n = Math.min(600, last - 1), v = sheet.getRange(last - n + 1, 1, n, 7).getValues();
+    return v.some(function (x) { return String(x[6]) === '보냄' && String(x[3]).trim() === 업체 && ((x[1] instanceof Date) ? formatDate(x[1]) : String(x[1]).trim()) === 오늘; });
+  } catch (e) { console.log('오늘나갔나_ 못 봄(첫 발주로 봄): ' + e.message); return false; }
+}
 function 방금보냈나_(오늘, 업체, body) {
   try {
     const sheet = getCartSheet_();
@@ -1322,12 +1348,12 @@ function 방금보냈나_(오늘, 업체, body) {
     const n = Math.min(300, last - 1);
     const v = sheet.getRange(last - n + 1, 1, n, 7).getValues();
     const 지금 = Date.now();
-    const 비교 = String(body).replace(/\s+/g, '');
+    const 비교 = 문자품목글_(body).replace(/\s+/g, '');   // 품목만 비교 — 두 번째는 「추가」 글이라 전체를 비교하면 두 번 나감
     for (let i = v.length - 1; i >= 0; i--) {
       if (String(v[i][6] || '').indexOf('보냄') !== 0) continue;
       if (String(v[i][1]).trim() !== 오늘) continue;
       if (String(v[i][3]).trim() !== 업체) continue;
-      if (String(v[i][4] || '').replace(/\s+/g, '') !== 비교) continue;
+      if (문자품목글_(v[i][4]).replace(/\s+/g, '') !== 비교) continue;
       const t = v[i][0];
       if (!(t instanceof Date)) continue;
       const 지난ms = 지금 - t.getTime();
@@ -1851,10 +1877,8 @@ function sendCartFor_(업체, items, 오늘, biz, device) {
   //      [백석점 발주 9/27(일)] 부추 3, 양파, 라면, …   ← 본문
   //
   //    ⚠️ SMS 에는 제목이 없습니다. 그래서 짧을 때는 본문에 넣습니다.
-  const 제목 = '백석점 발주 ' + formatDateShort_(biz);
-  const 품목글 = 본문조각.join(', ');
-  const channel = getByteLen('[' + 제목 + '] ' + 품목글) > CONFIG.FOOD.SMS_MAX_BYTES ? 'LMS' : 'SMS';
-  const body = (channel === 'LMS') ? 품목글 : ('[' + 제목 + '] ' + 품목글);
+  const 문자 = 업체문자_(본문조각, 오늘나갔나_(오늘, 업체));   // 26-12-26 [백석] / [백석추가]
+  const 제목 = 문자.제목, channel = 문자.channel, body = 문자.body;
   // ⚠️ 앱이 보낸 번호를 먼저 씁니다 (handleFoodOrder 와 같은 규칙).
   //    26-09-27 까지 여기만 CONFIG 를 먼저 봐서 사장님 번호로 나갔습니다.
   // 🔴 26-10-15 보안 점검표 3-① — 앱이 보낸 번호는 **쓰지 않습니다** (등록된 업체 번호만)
@@ -2417,6 +2441,26 @@ function handleFoodOrder(data) {
 
   if (msgs.length === 0) return jsonResponse({ ok: false, message: '발주 항목 없음' });
 
+  /* 🍶 26-12-26 주류 — 토요일엔 안 보냄 (사장님 「토요일에 발주가 안된다」 · 발주일 일·수·목) · 글은 서버가 만듦 · 10분 안 같은 것은 한 번만
+     🔴 같은 것 막기가 꼭 있어야 함 — 두 번 가면 두 번째가 「더 추가하겠습니다」가 되어 업체가 정말 두 배로 가져옴 (9/17 주류 6통) */
+  if (bizNow.getDay() === 6 && msgs.every(function (m) { return m.supplier === '주류'; }))
+    return jsonResponse({ ok: true, status: 'held', results: [{ supplier: '주류', ok: true, held: true }] });
+  let 앞주류 = null;
+  const 주류들 = msgs.filter(function (m) { return m.supplier === '주류' && m.items && m.items.length; });
+  if (주류들.length) {
+    const 표 = 주류들.map(function (m) { return m.items.join(','); }).join('/');
+    let 겹침 = false;
+    cartLock_(function () {
+      const P = PropertiesService.getScriptProperties(); let 앞 = null; try { 앞 = JSON.parse(P.getProperty('주류최근') || 'null'); } catch (e) {}
+      앞주류 = 앞;
+      겹침 = !!(앞 && 앞.표 === 표 && 앞.날 === dateStr && now.getTime() - 앞.at < 10 * 60 * 1000);
+      if (!겹침) P.setProperty('주류최근', JSON.stringify({ 표: 표, 날: dateStr, at: now.getTime() }));
+    });
+    if (겹침) { console.log('♻️ 주류 — 같은 발주가 방금 나갔습니다'); return jsonResponse({ ok: true, status: delayed ? 'scheduled' : undefined, results: [{ supplier: '주류', ok: true, skipped: true }] }); }
+    const 추가 = !!(앞주류 && 앞주류.날 === dateStr);
+    주류들.forEach(function (m) { const x = 업체문자_(m.items, 추가); m.body = x.body; m.channel = x.channel; m.제목 = x.제목; });
+  }
+
   // 스프레드시트 기록 (즉시 / 예약 모두)
   logFoodOrderToSheet(dateStr, msgs, delayed);
   // 🍶 주류가 나갔으면 두 폰이 같이 보게 표시 · 입력값은 비움 (26-10-04)
@@ -2442,12 +2486,13 @@ function handleFoodOrder(data) {
         실패.push(m.supplier + ': 전화번호 없음');
         return;
       }
-      const r = sendFoodSms(phone, m.body, m.channel);
+      const r = sendFoodSms(phone, m.body, m.channel, m.제목);
       results.push({ supplier: m.supplier, ok: r.ok, channel: m.channel });
       if (!r.ok) 실패.push(m.supplier + ': ' + r.message);
     });
 
     if (실패.length) {
+      if (주류들.length) PropertiesService.getScriptProperties().setProperty('주류최근', JSON.stringify(앞주류));   // 실패했으면 다시 누를 수 있게 앞 상태로
       alertFailure(
         '식자재 발주 발송 실패 (' + 실패.length + '/' + msgs.length + '건)',
         buildFoodOwnerSummary(msgs),
@@ -2493,10 +2538,9 @@ function scheduleFoodTrigger(now) {
 
 // ── 식자재 예약 저장 ──────────────────────────────────────────
 function savePendingFoodOrder(msgs, dateStr) {
-  PropertiesService.getScriptProperties().setProperty(
-    'PENDING_FOOD_ORDER',
-    JSON.stringify({ msgs: msgs, dateStr: dateStr })
-  );
+  // 26-12-26 앞 예약이 남아 있으면 이어 붙임 — 전에는 덮어써서 앞 것이 사라졌음 (고기 예약과 같은 병 · 12/23)
+  const P = PropertiesService.getScriptProperties(); let 앞 = []; try { 앞 = (JSON.parse(P.getProperty('PENDING_FOOD_ORDER') || 'null') || {}).msgs || []; } catch (e) {}
+  P.setProperty('PENDING_FOOD_ORDER', JSON.stringify({ msgs: 앞.concat(msgs), dateStr: dateStr }));
 }
 
 
@@ -2517,7 +2561,7 @@ function sendPendingFoodOrder() {
       실패.push(m.supplier + ': 전화번호 없음');
       return;
     }
-    const r = sendFoodSms(phone, m.body, m.channel);
+    const r = sendFoodSms(phone, m.body, m.channel, m.제목);
     if (!r.ok) 실패.push(m.supplier + ': ' + r.message);
   });
 
