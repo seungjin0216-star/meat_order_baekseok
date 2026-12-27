@@ -545,6 +545,7 @@ action=cart JSONP 답 뒤에 옛판깨우기_() 한 줄 — 그 폰 APP_VERSION 
 ```
 | 증상 | 원인 | 이걸로 가려낸다 | 해결 | 언제 |
 |---|---|---|---|---|
+| 배포 목록에 안 쓰는 옛 배포가 있음 | 예전에 만든 배포를 닫지 않음 | `clasp list-deployments` 에 @HEAD 와 지금 것 말고 더 보임 | 쓰는 곳 0건 확인 뒤 닫음 · 지금 것(AKfycbw97e3t…)은 그대로 | 26-12-27 |
 | @29 올린 직후 cart 가 오류 화면 | 새 `const 최소판_` 을 **doGet 함수 한가운데**에 끼워 넣음 → 「Cannot access before initialization」 | 올린 뒤 바로 `?action=cart&callback=cb` 를 불러 봄 | 상수를 함수 안으로 · 함수는 파일 맨 끝 · @30 (약 1분) | 26-10-09 |
 
 🔴 올린 뒤에는 **바뀐 길을 반드시 한 번 불러 본다** — 이번엔 그걸로 1분 만에 잡았다
