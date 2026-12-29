@@ -428,8 +428,9 @@ function doGet(e) {
 //  ② POST 수신
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 function doPost(e) {
+  let data = null;
   try {
-    const data = JSON.parse(e.postData.contents);
+    data = JSON.parse(e.postData.contents);
     if (data.type === 'order')      return handleOrder(data);
     if (data.type === 'stock')      return handleStock(data);
     if (data.type === 'food_order') return handleFoodOrder(data); // [v2.0]
@@ -445,6 +446,7 @@ function doPost(e) {
     return jsonResponse({ ok: false, message: '알 수 없는 type' });
   } catch (err) {
     console.log('doPost 오류: ' + err.message);
+    같은것풀기_(data);
     return jsonResponse({ ok: false, message: err.message });
   }
 }
@@ -1354,6 +1356,7 @@ function 방금보냈나_(오늘, 업체, body) {
       if (String(v[i][1]).trim() !== 오늘) continue;
       if (String(v[i][3]).trim() !== 업체) continue;
       if (문자품목글_(v[i][4]).replace(/\s+/g, '') !== 비교) continue;
+      if (String(v[i][6]) === '보냄(실패)' && PropertiesService.getScriptProperties().getProperty('문자거절_' + 업체) === 비교) return false;   // 🔓 26-12-29 문자 회사가 거절한 것 = 확실히 안 감 → 사람이 다시 누르면 보냄 (답을 못 받은 것은 계속 막음)
       const t = v[i][0];
       if (!(t instanceof Date)) continue;
       const 지난ms = 지금 - t.getTime();
@@ -1909,6 +1912,7 @@ function sendCartFor_(업체, items, 오늘, biz, device) {
   }
 
   const r = sendFoodSms(phone, body, channel, 제목);
+  try { PropertiesService.getScriptProperties().setProperty('문자거절_' + 업체, !r.ok && !r.모름 ? 문자품목글_(body).replace(/\s+/g, '') : ''); } catch (e) {}
 
   // ⚠️ 보냈다는 표시를 먼저 남깁니다. 실패했어도 남깁니다.
   //    안 남기면 또 보냅니다 — 그게 바로 막으려던 일입니다.
@@ -1919,7 +1923,7 @@ function sendCartFor_(업체, items, 오늘, biz, device) {
   });
 
   logFoodOrderToSheet(오늘, [{ supplier: 업체, body: body, channel: channel,
-                              items: 본문조각 }], false);
+                              items: 본문조각, 실패: !r.ok }], false);
 
   if (!r.ok) {
     alertFailure('바구니 발송 실패 (' + 업체 + ')', body, r.message || '알 수 없음');
@@ -1983,8 +1987,11 @@ function 방금같은것_(종류, data) {
   const cache = CacheService.getScriptCache();
   if (cache.get(key)) return true;
   cache.put(key, '1', 180);
+  data._dup = key;   // 처리 못 했으면 같은것풀기_ 로 풀어 줌
   return false;
 }
+/* 🔓 26-12-29 처리하다 오류가 났거나 업체 카톡이 거절됐으면 표시를 풂 — 안 풀면 3분 안에 다시 눌러도 「이미 들어감」이 됨 (거짓 보냄) */
+function 같은것풀기_(data) { try { if (data && data._dup) CacheService.getScriptCache().put(data._dup, '', 1); } catch (e) {} }
 
 function handleOrder(data) {
   if (방금같은것_('order', data)) { console.log('같은 고기 발주가 3분 안에 또 옴 → 건너뜀'); return jsonResponse({ ok: true, dup: true }); }
@@ -2050,15 +2057,16 @@ function handleOrder(data) {
   const 정정날짜 = 정정 ? ' ⚠️정정' : '';
   if (앞발주수 > 0) console.log('정정 발주 | 앞 발주 ' + 앞발주수 + '줄 대체됨 · 예약중:' + 예약중);
 
-  logOrderToSheet(dateStr, gcUse, gcDone, gcIng, currentStock, target, gcOrder, 토기록 ? 0 : dc, 토기록 ? 0 : mc, 토기록 ? [] : extras, isMondayDelay, 고기요일글_(data.days), 토기록 ? '토요일·기록만' : 자동 ? (안시킴 ? '통계·안시킴' : '통계') : '');
+  data._줄 = logOrderToSheet(dateStr, gcUse, gcDone, gcIng, currentStock, target, gcOrder, 토기록 ? 0 : dc, 토기록 ? 0 : mc, 토기록 ? [] : extras, isMondayDelay, 고기요일글_(data.days), 토기록 ? '토요일·기록만' : 자동 ? (안시킴 ? '통계·안시킴' : '통계') : '');
 
   // 🥩 [v6.0] 곱창도 넉넉하고 대창·막창·추가도 없음 → 업체에 안 보냄 · 재고 기록만 · 사장님께만 알림
   if (안시킴) {
     if (예약중) 예약발주거두기_(dateStr);
+    let sentFail = false;
     const 취소 = 앞발주수 > 0 && !예약중;   // 업체가 앞 발주를 이미 받았다 → 취소 문자
     if (취소) {
       const rc = sendAlimtalk(CONFIG.VENDOR_NUMBER, CONFIG.KAKAO.TEMPLATES.VENDOR_ORDER, { '날짜': dateStr + ' ⚠️정정', '발주요약': '⚠️ 정정 — 앞서 보낸 발주는 취소합니다. 오늘은 주문 없습니다' });
-      if (!rc.ok) alertFailure('고기 발주 취소 문자 실패', dateStr, rc.error);
+      if (!rc.ok) { 고기발송실패_(data, rc); alertFailure('고기 발주 취소 문자 실패', dateStr, rc.error); sentFail = true; }
     }
     sendAlimtalk(CONFIG.OWNER_NUMBER, CONFIG.KAKAO.TEMPLATES.ORDER_REPORT, {
       '날짜'     : dateStr,
@@ -2069,7 +2077,7 @@ function handleOrder(data) {
       '발주요약' : (토기록 ? '토요일 — 재고만 기록 (업체에 안 보냄 · 발주는 일요일)' + (딸린것 ? '\n⚠️ 대창·막창·추가를 골랐지만 안 보냈습니다 → 일요일에 넣어 주세요' : '')
                             : '오늘은 안 시킴 — 곱창 재고 넉넉 (재고만 기록)') + (취소 ? '\n▶ 앞서 보낸 발주는 업체에 취소 문자' : ''),
     });
-    return jsonResponse({ ok: true, gc_order: 0, target: target, none: true });
+    return jsonResponse({ ok: !sentFail, gc_order: 0, target: target, none: true });
   }
 
   const orderParts = ['곱창 ' + gcOrder + '개'];
@@ -2112,6 +2120,7 @@ function handleOrder(data) {
         '발주요약' : 정정머리 + orderSummary,
       });
       if (!rn.ok) {
+        고기발송실패_(data, rn);
         alertFailure('고기 발주 업체 발송 실패 (예약시각 경과분)', orderSummary, rn.error);
         return jsonResponse({ ok: false, gc_order: gcOrder, target: target, error: rn.error });
       }
@@ -2178,6 +2187,7 @@ function handleOrder(data) {
 
   // 업체 발송(r2)이 진짜다. 사장님 보고(r1)는 못 받아도 발주는 나가야 한다.
   if (!r2.ok) {
+    고기발송실패_(data, r2);
     alertFailure('고기 발주 업체 발송 실패', orderSummary, r2.error);
     return jsonResponse({ ok: false, gc_order: gcOrder, target: target, error: r2.error });
   }
@@ -2256,13 +2266,26 @@ function 앞줄대체_(시트이름, dateStr, 상태열) {
 }
 
 /** [v6.1] 같은 날 앞서 **업체에 보낸(또는 예약한)** 고기 발주 수 — 곱창 0 은 기록만 한 줄이라 안 셈 · 읽기만 */
+/* 📵 26-12-29 고기 발주 카톡이 업체에 안 갔음 → 그 줄 P칸에 적고(직원앱이 읽음) · 거절이면 바로 다시 누를 수 있게 풂 */
+function 고기발송실패_(data, r) {
+  try {
+    const sh = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID).getSheetByName(CONFIG.SHEET_ORDER);
+    상태열머리_(sh, 13); if (String(sh.getRange(1, 16).getValue() || '') === '') sh.getRange(1, 16).setValue('업체 발송');
+    sh.getRange(data._줄, 16).setValue(r.모름 ? '확인필요' : '발송실패');
+  } catch (e) { console.log('고기 발송실패 표시 못 함: ' + e.message); }
+  if (!r.모름) 같은것풀기_(data);
+}
 function 앞발송수_(dateStr) {
   const sheet = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID).getSheetByName(CONFIG.SHEET_ORDER);
   if (!sheet || sheet.getLastRow() < 2) return 0;
+  // 26-12-29 업체에 안 간 줄(P칸 「발송실패」)은 건너뛰고 **마지막으로 간 것**을 봄 — 안 간 것을 「앞서 보낸 발주」라고 하지 않게
   const n = Math.min(300, sheet.getLastRow() - 1);
-  return sheet.getRange(sheet.getLastRow() - n + 1, 1, n, 13).getValues().filter(function (r) {
-    return String(r[0]).trim() === dateStr && String(r[1]).trim() === '백석점' && String(r[12]).trim() !== '대체됨' && Number(r[7]) > 0;
-  }).length;
+  const v = sheet.getRange(sheet.getLastRow() - n + 1, 1, n, 16).getValues();
+  for (let i = v.length - 1; i >= 0; i--) {
+    if (String(v[i][0]).trim() !== dateStr || String(v[i][1]).trim() !== '백석점' || String(v[i][15]).trim() === '발송실패') continue;
+    return Number(v[i][7]) > 0 ? 1 : 0;
+  }
+  return 0;
 }
 
 /** [v6.1] 곱창 몇 보 — 사장앱 서버(meatplan)에 물어봄. 못 받으면 '' → 옛 계산으로 (발주가 끊기지 않게) */
@@ -2305,23 +2328,27 @@ function 보낸시각_() {
  *   답: { ok, order: '15시02분' | '보냄' | null, stock: … }
  */
 function 오늘고기_() {
-  const 오늘 = formatDate(getBusinessDate(new Date()));
+  const 오늘 = formatDate(getBusinessDate(new Date())), 달력 = formatDate(new Date());
   const ss = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID);
-  const 찾기 = function (시트이름, 상태열) {
+  // 🔍 26-12-29 V = 들어간 내용 (직원앱이 「내가 누른 것이 맞나」 맞춰 봄 — 있을 때만 「보냄」) · 입고는 자정 넘으면 달력 날짜로 적히므로 둘 다 봄
+  const out = { ok: true, date: 오늘, order: null, stock: null, orderV: null, stockV: null, orderFail: '' };
+  const 찾기 = function (시트이름, 상태열, 칸들) {
     const sh = ss.getSheetByName(시트이름);
     if (!sh || sh.getLastRow() < 2) return null;
     const n = Math.min(100, sh.getLastRow() - 1);
-    const 폭 = Math.min(상태열 + 1, sh.getLastColumn());
-    const v = sh.getRange(sh.getLastRow() - n + 1, 1, n, 폭).getValues();
+    const v = sh.getRange(sh.getLastRow() - n + 1, 1, n, 16).getDisplayValues();
     for (let i = v.length - 1; i >= 0; i--) {               // 최근 것부터
-      if (String(v[i][0]).trim() !== 오늘) continue;
+      const 날 = String(v[i][0]).trim(); if (날 !== 오늘 && !(상태열 === 8 && 날 === 달력)) continue;
       if (String(v[i][1]).trim() !== '백석점') continue;
       if (String(v[i][상태열 - 1] || '').trim() === '대체됨') continue;
-      return String(v[i][상태열] || '').trim() || '보냄';
+      return { at: String(v[i][상태열] || '').trim() || '보냄', V: 칸들.map(function (c) { return String(v[i][c]).trim(); }).join('|'), 실패: 상태열 === 13 ? String(v[i][15] || '').trim() : '' };
     }
     return null;
   };
-  return { ok: true, date: 오늘, order: 찾기(CONFIG.SHEET_ORDER, 13), stock: 찾기(CONFIG.SHEET_STOCK, 8) };
+  const o = 찾기(CONFIG.SHEET_ORDER, 13, [2, 3, 4, 8, 9, 10]), s = 찾기(CONFIG.SHEET_STOCK, 8, [2, 3, 4, 5, 6]);
+  if (o) { out.order = o.at; out.orderV = o.V; out.orderFail = o.실패; }
+  if (s) { out.stock = s.at; out.stockV = s.V; }
+  return out;
 }
 
 /** 🔍 오늘고기_ 가 무엇을 주는지 — 읽기만 합니다 (안전) */
@@ -2478,6 +2505,7 @@ function handleFoodOrder(data) {
     // 즉시 발송
     const results = [];
     const 실패   = [];
+    let 모름 = false;
     msgs.forEach(function(m) {
       const phone = String(CONFIG.FOOD.PHONES[m.supplier] || '').replace(/-/g, '');   // 🔴 26-10-15 등록 번호만 (보안 3-①)
       if (!phone) {
@@ -2488,11 +2516,11 @@ function handleFoodOrder(data) {
       }
       const r = sendFoodSms(phone, m.body, m.channel, m.제목);
       results.push({ supplier: m.supplier, ok: r.ok, channel: m.channel });
-      if (!r.ok) 실패.push(m.supplier + ': ' + r.message);
+      if (!r.ok) { 실패.push(m.supplier + ': ' + r.message); if (r.모름) 모름 = true; 발주줄실패_(SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID).getSheetByName(CONFIG.FOOD.SHEET_NAME), m.줄); }
     });
 
     if (실패.length) {
-      if (주류들.length) PropertiesService.getScriptProperties().setProperty('주류최근', JSON.stringify(앞주류));   // 실패했으면 다시 누를 수 있게 앞 상태로
+      if (주류들.length && !모름) PropertiesService.getScriptProperties().setProperty('주류최근', JSON.stringify(앞주류));   // 실패했으면 다시 누를 수 있게 앞 상태로
       alertFailure(
         '식자재 발주 발송 실패 (' + 실패.length + '/' + msgs.length + '건)',
         buildFoodOwnerSummary(msgs),
@@ -2758,7 +2786,7 @@ function sendAlimtalk(to, templateId, variables) {
 
   } catch (err) {
     console.log('알림톡 예외: ' + err.message);
-    return { ok: false, error: err.message };
+    return { ok: false, 모름: true, error: err.message };   // 모름 = 거절이 아니라 답을 못 받음 (갔을 수도 있음)
   }
 }
 
@@ -2822,7 +2850,7 @@ function sendSms(to, text, type, subject) {
     return { ok: true };
   } catch (err) {
     console.log('SMS 예외: ' + err.message);
-    return { ok: false, message: err.message };
+    return { ok: false, 모름: true, message: err.message };   // 모름 = 거절이 아니라 답을 못 받음 (갔을 수도 있음 → 같은 것 막기를 풀지 않음)
   }
 }
 
@@ -2856,6 +2884,7 @@ function logOrderToSheet(dateStr, gcUse, gcDone, gcIng, total, target, gcOrder, 
   // [v5.1] M 상태(정정되면 「대체됨」) · N 보낸 시각 — 매장앱이 두 폰에서 같이 봅니다
   // ⚠️ O칸 = 고기 요일 (26-10-14) · 앞 칸들은 그대로 (손익·meatToday 가 읽는 자리)
   sheet.appendRow([dateStr,'백석점',gcUse,gcDone,gcIng,total,target,gcOrder,dc,mc,extras.join(', '),holidayNote+delayNote+(계산 ? ' ' + 계산 : ''),'',보낸시각_(),요일 || '']);
+  return sheet.getLastRow();
 }
 
 function logStockToSheet(dateStr, gc, dc, mc, bs, extras) {
@@ -2870,6 +2899,11 @@ function logStockToSheet(dateStr, gc, dc, mc, bs, extras) {
 }
 
 // [v2.0] 식자재 발주 기록
+/* 📵 26-12-29 문자가 안 간 줄 I칸 「발송실패」 — 손익이 이 줄을 원가에서 뺌 (원당과 같음 · 안 적으면 다시 보냈을 때 두 번 잡힘) */
+function 발주줄실패_(sheet, 줄) {
+  try { if (!줄) return; if (String(sheet.getRange(1, 9).getValue() || '') === '') sheet.getRange(1, 9).setValue('발송'); sheet.getRange(줄, 9).setValue('발송실패'); }
+  catch (e) { console.log('발송실패 표시 못 함: ' + e.message); }
+}
 function logFoodOrderToSheet(dateStr, msgs, delayed) {
   try {
     const ss    = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID);
@@ -2885,6 +2919,8 @@ function logFoodOrderToSheet(dateStr, msgs, delayed) {
         (m.items ? m.items.join(', ') : m.body), m.channel,
         delayed ? '예약(화20:30)' : '즉시',
       ]);
+      if (m.실패) 발주줄실패_(sheet, sheet.getLastRow());
+      else m.줄 = sheet.getLastRow();
     });
   } catch (err) {
     console.log('식자재 시트 기록 오류: ' + err.message);
